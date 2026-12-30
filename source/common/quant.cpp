@@ -25,6 +25,9 @@
 #include "common.h"
 #include "primitives.h"
 #include "quant.h"
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "framedata.h"
 #include "entropy.h"
 #include "yuv.h"
@@ -36,6 +39,33 @@ using namespace X265_NS;
 #define SIGN(x,y) ((x^(y >> 31))-(y >> 31))
 
 namespace {
+
+/* Significant-coefficient context offsets indexed by [scanType][patternSigCtx][scanPosInCG].
+ * patternSigCtx 4 is the fixed 4x4 pattern. */
+static const uint8_t g_ctxSigBase[3][5][16] =
+{
+    {
+        { 2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 1, 2, 0, 1, 2, 0, 0, 1, 2, 0, 0, 1, 0, 0, 0 },
+        { 2, 2, 1, 2, 1, 0, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        { 0, 2, 1, 6, 3, 4, 7, 6, 4, 5, 7, 8, 5, 8, 8, 8 },
+    },
+    {
+        { 2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0 },
+        { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        { 0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8 },
+    },
+    {
+        { 2, 1, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0, 2, 1, 0, 0 },
+        { 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 },
+        { 0, 2, 6, 7, 1, 3, 6, 7, 4, 4, 8, 8, 5, 5, 8, 8 },
+    },
+};
 
 struct coeffGroupRDStats
 {
@@ -136,32 +166,48 @@ inline uint32_t getICRateCost(uint32_t absLevel, int32_t diffLevel, const int* g
 
         return absLevel == 2 ? greaterOneBits[1] + levelAbsBits : greaterOneBits[0];
     }
+
+    uint32_t rem = (uint32_t)diffLevel >> absGoRice;
+    uint32_t rate;
+    if (rem < COEF_REMAIN_BIN_REDUCTION)
+        rate = (rem + 1 + absGoRice) << 15;
     else
     {
-        uint32_t rate;
-        uint32_t symbol = diffLevel;
-        if ((symbol >> absGoRice) < COEF_REMAIN_BIN_REDUCTION)
-        {
-            uint32_t length = symbol >> absGoRice;
-            rate = (length + 1 + absGoRice) << 15;
-        }
-        else
-        {
-            uint32_t length = 0;
-            symbol = (symbol >> absGoRice) - COEF_REMAIN_BIN_REDUCTION;
-            if (symbol)
-            {
-                unsigned long idx;
-                BSR(idx, symbol + 1);
-                length = idx;
-            }
-
-            rate = (COEF_REMAIN_BIN_REDUCTION + length + absGoRice + 1 + length) << 15;
-        }
-        rate += c1c2Rate;
-        return rate;
+        /* BSR(rem - 2) equals the old BSR(symbol + 1) for symbol = rem - 3, including rem == 3. */
+        unsigned long idx;
+        BSR(idx, rem - 2);
+        rate = (COEF_REMAIN_BIN_REDUCTION + 1 + absGoRice + 2 * (uint32_t)idx) << 15;
     }
+    return rate + c1c2Rate;
 }
+
+#if defined(__AVX2__)
+static inline int countPopcnt(unsigned int v)
+{
+#if defined(_MSC_VER)
+    return (int)__popcnt(v);
+#else
+    return __builtin_popcount(v);
+#endif
+}
+
+/* Apply the residual sign to all quantized levels in a block and count the non-zero ones. */
+static inline uint32_t signAndCountCoeffs(int16_t* dstCoeff, const int16_t* resiDctCoeff, int numCoeff)
+{
+    const __m256i zero = _mm256_setzero_si256();
+    int zeroLanes = 0;
+    for (int i = 0; i < numCoeff; i += 16)
+    {
+        __m256i level = _mm256_loadu_si256((const __m256i*)(dstCoeff + i));
+        __m256i sign = _mm256_srai_epi16(_mm256_loadu_si256((const __m256i*)(resiDctCoeff + i)), 15);
+        __m256i signedLevel = _mm256_sub_epi16(_mm256_xor_si256(level, sign), sign);
+        _mm256_storeu_si256((__m256i*)(dstCoeff + i), signedLevel);
+        __m256i isZero = _mm256_cmpeq_epi16(signedLevel, zero);
+        zeroLanes += countPopcnt((unsigned int)_mm256_movemask_epi8(isZero)) >> 1;
+    }
+    return (uint32_t)(numCoeff - zeroLanes);
+}
+#endif
 
 }
 
@@ -734,6 +780,7 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
         const uint64_t cgBlkPosMask = ((uint64_t)1 << cgBlkPos);
         const int patternSigCtx = calcPatternSigCtx(sigCoeffGroupFlag64, cgPosX, cgPosY, cgBlkPos, cgStride);
         const int ctxSigOffset = firstSignificanceMapContext + (cgScanPos && bIsLuma ? 3 : 0);
+        const uint8_t* const ctxSigBase = g_ctxSigBase[scanType][(log2TrSize == 2) ? 4 : patternSigCtx];
 
         if (c1 == 0)
             ctxSet++;
@@ -773,19 +820,18 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
 
             // coefficient level estimation
             const int* greaterOneBits = estBitsSbac.greaterOneBits[4 * ctxSet + c1];
-            static const uint64_t table_cnt64[4] = {0x0000000100110112ULL, 0x0000000011112222ULL, 0x0012001200120012ULL, 0x2222222222222222ULL};
-            uint64_t ctxCnt = (trSize == 4) ? 0x8877886654325410ULL : table_cnt64[patternSigCtx];
-            const uint32_t ctxSig = (blkPos == 0) ? 0 : ((ctxCnt >> (4 * scan4x4[scanPosinCG])) & 0xF) + ctxSigOffset;
+            const uint32_t ctxSig = (blkPos == 0) ? 0 : ctxSigBase[scanPosinCG] + ctxSigOffset;
             X265_CHECK(ctxSig == getSigCtxInc(patternSigCtx, log2TrSize, trSize, blkPos, bIsLuma, firstSignificanceMapContext), "sigCtx check failure\n");
 
             if (!(subFlagMask & 1))
             {
                 // fast zero coeff path
                 /* set default costs to uncoded costs */
-                costSig[scanPos] = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
-                costCoeff[scanPos] = uncodedCost + costSig[scanPos];
+                const int64_t sig = SIGCOST(estBitsSbac.significantBits[0][ctxSig]);
+                costSig[scanPos] = sig;
+                costCoeff[scanPos] = uncodedCost + sig;
                 sigRateDelta[blkPos] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
-                totalRdCost += costCoeff[scanPos] - uncodedCost;
+                totalRdCost += sig;
                 rateIncUp[blkPos] = greaterOneBits[0];
 
                 subFlagMask >>= 1;
@@ -823,6 +869,7 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
                     sigRateDelta[blkPos] = estBitsSbac.significantBits[1][ctxSig] - estBitsSbac.significantBits[0][ctxSig];
                     sigCoefBits = estBitsSbac.significantBits[1][ctxSig];
                 }
+                const int64_t sigCost = SIGCOST(sigCoefBits);
 
                 const uint32_t unQuantLevel = (maxAbsLevel * (unquantScale[blkPos] << per) + unquantRound);
                 // NOTE: X265_MAX(maxAbsLevel - 1, 1) ==> (X>=2 -> X-1), (X<2 -> 1)  | (0 < X < 2 ==> X=1)
@@ -847,7 +894,7 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
                     {
                         level = 1;
                         costCoeff[scanPos] = curCost;
-                        costSig[scanPos] = SIGCOST(sigCoefBits);
+                        costSig[scanPos] = sigCost;
                     }
                 }
                 else if (maxAbsLevel)
@@ -881,13 +928,13 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
                     {
                         level = maxAbsLevel;
                         costCoeff[scanPos] = curCost0;
-                        costSig[scanPos] = SIGCOST(sigCoefBits);
+                        costSig[scanPos] = sigCost;
                     }
                     if (curCost1 < costCoeff[scanPos])
                     {
                         level = maxAbsLevel - 1;
                         costCoeff[scanPos] = curCost1;
-                        costSig[scanPos] = SIGCOST(sigCoefBits);
+                        costSig[scanPos] = sigCost;
                     }
                 }
 
@@ -1123,18 +1170,6 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
         }
     }
 
-    /* recount non-zero coefficients and re-apply sign of DCT coef */
-    numSig = 0;
-    for (int pos = 0; pos < bestLastIdx; pos++)
-    {
-        int blkPos = scan[pos];
-        int level  = dstCoeff[blkPos];
-        numSig += (level != 0);
-
-        uint32_t mask = (int32_t)m_resiDctCoeff[blkPos] >> 31;
-        dstCoeff[blkPos] = (int16_t)((level ^ mask) - mask);
-    }
-
     // Average 49.62 pixels
     /* clean uncoded coefficients */
     X265_CHECK((uint32_t)(X265_MIN(lastScanPos, bestLastIdx) | (SCAN_SET_SIZE - 1)) < trSize * trSize,
@@ -1151,6 +1186,22 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
         memset(&dstCoeff[blkPos + 2 * trSize], 0, 4 * sizeof(*dstCoeff));
         memset(&dstCoeff[blkPos + 3 * trSize], 0, 4 * sizeof(*dstCoeff));
     }
+
+    /* recount non-zero coefficients and re-apply sign of DCT coef */
+#if defined(__AVX2__)
+    numSig = signAndCountCoeffs(dstCoeff, m_resiDctCoeff, 1 << (log2TrSize * 2));
+#else
+    numSig = 0;
+    for (int pos = 0; pos < bestLastIdx; pos++)
+    {
+        int blkPos = scan[pos];
+        int level  = dstCoeff[blkPos];
+        numSig += (level != 0);
+
+        uint32_t mask = (int32_t)m_resiDctCoeff[blkPos] >> 31;
+        dstCoeff[blkPos] = (int16_t)((level ^ mask) - mask);
+    }
+#endif
 
     /* rate-distortion based sign-hiding */
     if (signHideMask && numSig >= 2)
@@ -1201,12 +1252,13 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
                     {
                         const uint32_t blkPos = scan[n + subPos];
                         const int32_t signCoef = m_resiDctCoeff[blkPos]; /* pre-quantization DCT coeff */
+                        const int absSignCoef = abs(signCoef);
                         const int absLevel = abs(dstCoeff[blkPos]);
                         // TODO: this is constant in non-scaling mode
                         const uint32_t preDQuantLevelDiff = (unquantScale[blkPos] << per);
-                        const uint32_t unQuantLevel = (absLevel * (unquantScale[blkPos] << per) + unquantRound);
+                        const uint32_t unQuantLevel = (absLevel * preDQuantLevelDiff + unquantRound);
 
-                        int d = abs(signCoef) - (unQuantLevel >> unquantShift);
+                        int d = absSignCoef - (unQuantLevel >> unquantShift);
                         X265_CHECK((uint32_t)UNQUANT(absLevel) == (unQuantLevel >> unquantShift), "dquant check failed\n");
 
                         const int64_t origDist = (((int64_t)d * d));
@@ -1214,15 +1266,15 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
 #define DELTARDCOST(d0, d, deltabits) ((int64_t)((uint64_t)((int64_t)d * d - d0) << scaleBits) + ((lambda2 * (int64_t)(deltabits)) >> 8))
 
                         const uint32_t isOne = (absLevel == 1);
-                        if (dstCoeff[blkPos])
+                        if (absLevel)
                         {
-                            d = abs(signCoef) - ((unQuantLevel + preDQuantLevelDiff) >> unquantShift);
+                            d = absSignCoef - ((unQuantLevel + preDQuantLevelDiff) >> unquantShift);
                             X265_CHECK((uint32_t)UNQUANT(absLevel + 1) == ((unQuantLevel + preDQuantLevelDiff) >> unquantShift), "dquant check failed\n");
                             int64_t costUp = DELTARDCOST(origDist, d, rateIncUp[blkPos]);
 
                             /* if decrementing would make the coeff 0, we can include the
                              * significant coeff flag cost savings */
-                            d = abs(signCoef) - ((unQuantLevel - preDQuantLevelDiff) >> unquantShift);
+                            d = absSignCoef - ((unQuantLevel - preDQuantLevelDiff) >> unquantShift);
                             X265_CHECK((uint32_t)UNQUANT(absLevel - 1) == ((unQuantLevel - preDQuantLevelDiff) >> unquantShift), "dquant check failed\n");
                             int downBits = rateIncDown[blkPos] - (isOne ? (IEP_RATE + sigRateDelta[blkPos]) : 0);
                             int64_t costDown = DELTARDCOST(origDist, d, downBits);
@@ -1244,7 +1296,7 @@ uint32_t Quant::rdoQuant(const CUData &cu, int16_t *dstCoeff, TextType ttype, ui
                         else
                         {
                             /* evaluate changing an uncoded coeff 0 to a coded coeff +/-1 */
-                            d = abs(signCoef) - ((preDQuantLevelDiff + unquantRound) >> unquantShift);
+                            d = absSignCoef - ((preDQuantLevelDiff + unquantRound) >> unquantShift);
                             X265_CHECK((uint32_t)UNQUANT(1) == ((preDQuantLevelDiff + unquantRound) >> unquantShift), "dquant check failed\n");
                             curCost = DELTARDCOST(origDist, d, rateIncUp[blkPos] + IEP_RATE + sigRateDelta[blkPos]);
                             curChange = 1;

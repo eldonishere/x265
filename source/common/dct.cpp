@@ -31,6 +31,9 @@
 #include "primitives.h"
 #include "contexts.h"   // costCoeffNxN_c
 #include "threading.h"  // BSR
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 using namespace X265_NS;
 
@@ -1078,12 +1081,39 @@ static void nonPsyRdoQuantAll_c(const int16_t *resiDctCoeff, int64_t *costUncode
     const int numCoeff = 1 << (2 * log2TrSize);
 
     int64_t totalCost = 0;
+#if defined(__AVX2__)
+    constexpr int shift = SCALE_BITS - 2 * (MAX_TR_DYNAMIC_RANGE - X265_DEPTH - log2TrSize);
+    __m256i acc = _mm256_setzero_si256();
+    for (int blkPos = 0; blkPos < numCoeff; blkPos += 16)
+    {
+        __m256i v = _mm256_loadu_si256((const __m256i*)(resiDctCoeff + blkPos));
+        __m256i lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v));
+        __m256i hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(v, 1));
+        lo = _mm256_mullo_epi32(lo, lo);
+        hi = _mm256_mullo_epi32(hi, hi);
+        __m256i q0 = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(lo)), shift);
+        __m256i q1 = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_extracti128_si256(lo, 1)), shift);
+        __m256i q2 = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_castsi256_si128(hi)), shift);
+        __m256i q3 = _mm256_slli_epi64(_mm256_cvtepi32_epi64(_mm256_extracti128_si256(hi, 1)), shift);
+        _mm256_storeu_si256((__m256i*)(costUncoded + blkPos), q0);
+        _mm256_storeu_si256((__m256i*)(costUncoded + blkPos + 4), q1);
+        _mm256_storeu_si256((__m256i*)(costUncoded + blkPos + 8), q2);
+        _mm256_storeu_si256((__m256i*)(costUncoded + blkPos + 12), q3);
+        acc = _mm256_add_epi64(acc, q0);
+        acc = _mm256_add_epi64(acc, q1);
+        acc = _mm256_add_epi64(acc, q2);
+        acc = _mm256_add_epi64(acc, q3);
+    }
+    __m128i sum = _mm_add_epi64(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    totalCost = (int64_t)_mm_cvtsi128_si64(sum) + (int64_t)_mm_cvtsi128_si64(_mm_srli_si128(sum, 8));
+#else
     for (int blkPos = 0; blkPos < numCoeff; blkPos++)
     {
         int64_t signCoef = resiDctCoeff[blkPos];
         costUncoded[blkPos] = static_cast<int64_t>((double)((signCoef * signCoef) << scaleBits));
         totalCost += costUncoded[blkPos];
     }
+#endif
     *totalUncodedCost += totalCost;
     *totalRdCost += totalCost;
 }
