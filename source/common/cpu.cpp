@@ -140,6 +140,13 @@ unsigned long x265_getauxval(unsigned long type)
 #endif
 }
 
+static bool slowBmi2 = false;
+
+bool detectSlowBmi2()
+{
+    return slowBmi2;
+}
+
 #if X265_ARCH_X86
 #include "x86/cpu.h"
 
@@ -154,9 +161,12 @@ uint32_t cpu_detect(bool benableavx512)
 {
     (void)benableavx512;
     uint32_t flags = 0;
+    slowBmi2 = false;
 
 #ifdef ENABLE_ASSEMBLY
-    flags = x86_cpu_detect(benableavx512);
+    bool slow = false;
+    flags = x86_cpu_detect(benableavx512, &slow);
+    slowBmi2 = slow;
     if (flags & X265_CPU_AVX512)
         enable512 = true;
 #endif

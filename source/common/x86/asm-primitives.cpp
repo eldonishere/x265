@@ -969,6 +969,7 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
         CHROMA_444_VERT_FILTERS(sse2);
 
 #if X86_64
+        p.costC1C2Flag = PFX(costC1C2Flag_sse2);
         ALL_LUMA_PU(luma_hpp, interp_8tap_horiz_pp, sse2);
         p.pu[LUMA_4x4].luma_hpp = PFX(interp_8tap_horiz_pp_4x4_sse2);
         ALL_LUMA_PU(luma_hps, interp_8tap_horiz_ps, sse2);
@@ -1329,6 +1330,7 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
         p.chroma[X265_CSP_I422].pu[CHROMA_422_6x16].p2s[NONALIGNED] = PFX(filterPixelToShort_6x16_sse4);
         p.costCoeffRemain = PFX(costCoeffRemain_sse4);
 #if X86_64
+        p.costCoeffNxN = PFX(costCoeffNxN_sse4);
         p.saoCuStatsE0 = PFX(saoCuStatsE0_sse4);
         p.saoCuStatsE1 = PFX(saoCuStatsE1_sse4);
         p.saoCuStatsE2 = PFX(saoCuStatsE2_sse4);
@@ -2375,8 +2377,16 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main10
 
         if (cpuMask & X265_CPU_BMI2)
         {
-            p.scanPosLast = PFX(scanPosLast_avx2_bmi2);
-            p.costCoeffNxN = PFX(costCoeffNxN_avx2_bmi2);
+            if (detectSlowBmi2())
+            {
+                p.scanPosLast = PFX(scanPosLast_shuf_avx2_bmi2);
+                p.costCoeffNxN = PFX(costCoeffNxN_shuf_avx2_bmi2);
+            }
+            else
+            {
+                p.scanPosLast = PFX(scanPosLast_avx2_bmi2);
+                p.costCoeffNxN = PFX(costCoeffNxN_avx2_bmi2);
+            }
         }
     }
     if (cpuMask & X265_CPU_AVX512)
@@ -4750,8 +4760,16 @@ void setupAssemblyPrimitives(EncoderPrimitives &p, int cpuMask) // Main
 
         if (cpuMask & X265_CPU_BMI2)
         {
-            p.scanPosLast = PFX(scanPosLast_avx2_bmi2);
-            p.costCoeffNxN = PFX(costCoeffNxN_avx2_bmi2);
+            if (detectSlowBmi2())
+            {
+                p.scanPosLast = PFX(scanPosLast_shuf_avx2_bmi2);
+                p.costCoeffNxN = PFX(costCoeffNxN_shuf_avx2_bmi2);
+            }
+            else
+            {
+                p.scanPosLast = PFX(scanPosLast_avx2_bmi2);
+                p.costCoeffNxN = PFX(costCoeffNxN_avx2_bmi2);
+            }
         }
         p.cu[BLOCK_32x32].copy_ps = PFX(blockcopy_ps_32x32_avx2);
         p.chroma[X265_CSP_I420].cu[CHROMA_420_32x32].copy_ps = PFX(blockcopy_ps_32x32_avx2);

@@ -53,6 +53,7 @@ unsigned long x265_getauxval(unsigned long);
 namespace X265_NS {
 uint32_t cpu_detect(bool);
 bool detect512();
+bool detectSlowBmi2();
 
 struct cpu_name_t
 {

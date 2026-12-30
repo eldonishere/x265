@@ -34,7 +34,15 @@ include(CheckCXXSourceCompiles)
 
 option(FPROFILE_GENERATE "Compile executable to generate usage data" OFF)
 option(FPROFILE_USE "Compile executable using generated usage data" OFF)
-option(NATIVE_BUILD "Target the build CPU" OFF)
+# Default to targeting the build CPU on native x86_64 builds. With GCC/Clang
+# this adds -march=native (znver1 on AMD Zen+/Ryzen 5 3400G). Disable with
+# -DNATIVE_BUILD=OFF for portable binaries.
+set(_x265_native_default OFF)
+if(NOT CMAKE_CROSSCOMPILING AND CMAKE_SIZEOF_VOID_P MATCHES "8" AND
+   CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_x265_native_default ON)
+endif()
+option(NATIVE_BUILD "Target the build CPU" ${_x265_native_default})
 option(STATIC_LINK_CRT "Statically link C and C++ runtimes for release builds" OFF)
 mark_as_advanced(FPROFILE_USE FPROFILE_GENERATE NATIVE_BUILD)
 # X265_BUILD must be incremented each time the public API is changed

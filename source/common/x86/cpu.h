@@ -44,13 +44,16 @@ uint64_t PFX(cpu_xgetbv)(int xcr);
 #pragma warning(disable: 4309) // truncation of constant value
 #endif
 
-static inline uint32_t x86_cpu_detect(bool benableavx512)
+static inline uint32_t x86_cpu_detect(bool benableavx512, bool* slowBmi2)
 {
     uint32_t flags = 0;
     uint32_t eax, ebx, ecx, edx;
     uint32_t vendor[4] = { 0 };
     uint32_t max_extended_cap, max_basic_cap;
     uint64_t xcr0 = 0;
+
+    if (slowBmi2)
+        *slowBmi2 = false;
 
 #if !X86_64
     if (!PFX(cpu_cpuid_test)())
@@ -156,6 +159,11 @@ static inline uint32_t x86_cpu_detect(bool benableavx512)
 
         if (!strcmp(vendor_str, "AuthenticAMD"))
         {
+            int family = ((eax >> 8) & 0xf) + ((eax >> 20) & 0xff);
+            /* PEXT/PDEP are microcoded and slow on Zen/Zen+/Zen2 (family 0x17)
+             * and Excavator (family 0x15). Prefer the vpshufb-based kernels. */
+            if ((flags & X265_CPU_BMI2) && (family == 0x15 || family == 0x17))
+                *slowBmi2 = true;
             if (edx & 0x00400000)
                 flags |= X265_CPU_MMX2;
             if ((flags & X265_CPU_SSE2) && !(flags & X265_CPU_SSE2_IS_FAST))
